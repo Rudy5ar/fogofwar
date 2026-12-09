@@ -274,11 +274,9 @@ export function SpoilerApp() {
       <header className="top">
         <div className="top-inner">
           <span className="mark">
-            <Icon name="eye-off" size={22} />
-            <span className="mark-text">
-              Fog of War
-              <span className="mark-sub">Spoiler-free LoL esports</span>
-            </span>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/brand-mark.png" alt="" width={28} height={28} className="mark-icon" />
+            <span>Fog of War</span>
           </span>
           <nav className="tabs" aria-label="Events">
             {[...LEAGUES, ...(demo ? [{ slug: "demo" as const, name: "Demo" }] : [])].map((l) => (

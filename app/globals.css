@@ -108,24 +108,18 @@ ul {
   align-items: center;
   gap: 10px;
   flex: none;
-  font: 700 20px/1 var(--font-display);
-  letter-spacing: 0.02em;
-}
-
-.mark svg {
-  color: var(--gold);
-}
-
-.mark-text {
-  display: grid;
-  gap: 3px;
-}
-
-.mark-sub {
-  color: var(--muted);
-  font: 500 12px/1 var(--font-ui);
-  letter-spacing: 0;
+  font: 600 18px/1 var(--font-display);
+  letter-spacing: 0.01em;
+  color: var(--text);
   white-space: nowrap;
+}
+
+.mark-icon {
+  display: block;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  flex: none;
 }
 
 .tabs {
