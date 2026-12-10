@@ -2,28 +2,63 @@ import type { Match, Team } from "./types";
 
 // A broadcast day runs past midnight (an NA-hosted Worlds ends around 04:00 in Europe), so a day starts at 06:00 local.
 const DAY_START_HOUR = 6;
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
-function calendarDay(d: Date, tz: string) {
+export function isValidDay(day: string): boolean {
+  if (!DAY_RE.test(day)) return false;
+  const ms = Date.parse(`${day}T12:00:00Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+}
+
+export function isValidTimeZone(tz: string): boolean {
+  if (!tz) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function localDateTime(d: Date, tz: string): { day: string; hour: number } {
   let f = formatters.get(tz);
   if (!f) {
-    // en-CA formats as YYYY-MM-DD.
-    f = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" });
+    // en-CA gives ISO-ordered YYYY-MM-DD parts; checking wall-clock hour avoids DST offset drift.
+    f = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+    });
     formatters.set(tz, f);
   }
-  return f.format(d);
+  let y = "";
+  let m = "";
+  let day = "";
+  let hour = 0;
+  for (const p of f.formatToParts(d)) {
+    if (p.type === "year") y = p.value;
+    else if (p.type === "month") m = p.value;
+    else if (p.type === "day") day = p.value;
+    else if (p.type === "hour") hour = Number(p.value) % 24;
+  }
+  return { day: `${y}-${m}-${day}`, hour };
 }
 
 /** The broadcast day a timestamp belongs to in the chosen time zone, as YYYY-MM-DD. */
 export function dayKey(iso: string | Date, tz: string) {
   const d = typeof iso === "string" ? new Date(iso) : iso;
-  return calendarDay(new Date(d.getTime() - DAY_START_HOUR * 3_600_000), tz);
+  const { day, hour } = localDateTime(d, tz);
+  return hour < DAY_START_HOUR ? addDays(day, -1) : day;
 }
 
 /** True for a match that is on the chosen day's broadcast but after midnight. */
 export function isAfterMidnight(iso: string, tz: string) {
-  return calendarDay(new Date(iso), tz) !== dayKey(iso, tz);
+  return localDateTime(new Date(iso), tz).hour < DAY_START_HOUR;
 }
 
 export function todayKey(tz: string) {
@@ -42,8 +77,8 @@ export function tournamentDays(all: Match[], tz: string) {
   return days;
 }
 
-// Round-robin and Swiss blocks produce a table; everything else (Playoffs, Knockouts, Finals...) is a bracket.
-const TABLE_BLOCK = /^(week|swiss|groups?|round \d|regional qualifier)/i;
+// Round-robin and Swiss blocks produce a table; everything else (Playoffs, Knockouts, Finals, Regional Qualifier) is a bracket.
+const TABLE_BLOCK = /^(week|swiss|groups?|round \d)/i;
 
 export function isTableBlock(block: string) {
   return TABLE_BLOCK.test(block);
@@ -101,16 +136,33 @@ export function buildDay(all: Match[], day: string, shown: Set<string>, tz: stri
     const stageKey = (m: Match) => stageOf(m.block) ?? m.block;
     const stageStart = new Map<string, string>();
     for (const m of all) if (!stageStart.has(stageKey(m))) stageStart.set(stageKey(m), m.start);
+
+    // Swiss rounds are drawn only after the entire preceding round completes, even when a round spans multiple days.
+    const swissRound = new Map<string, number>();
+    const swissGames = new Map<string, number>();
+    for (const m of all) {
+      if (!isSwissBlock(m.block) || m.teams.some(isTbd)) continue;
+      const [a, b] = m.teams;
+      const r = Math.max(swissGames.get(a.code) ?? 0, swissGames.get(b.code) ?? 0);
+      swissRound.set(m.id, r);
+      swissGames.set(a.code, r + 1);
+      swissGames.set(b.code, r + 1);
+    }
+
     const pending = all.filter((m) => dayKey(m.start, tz) > day);
     for (const m of pending) {
       if (m.teams.some(isTbd)) continue;
       const stage = stageKey(m);
       const codes = m.teams.map((t) => t.code);
-      const blocked = pending.some((p) =>
-        stageKey(p) === stage
-          ? p.start < m.start && p.teams.some((t) => codes.includes(t.code))
-          : stageStart.get(stageKey(p))! < stageStart.get(stage)!,
-      );
+      const mRound = swissRound.get(m.id);
+      const blocked = pending.some((p) => {
+        if (stageKey(p) !== stage) return stageStart.get(stageKey(p))! < stageStart.get(stage)!;
+        if (stage === "swiss" && mRound !== undefined) {
+          const pRound = swissRound.get(p.id);
+          return pRound !== undefined && pRound < mRound;
+        }
+        return p.id !== m.id && p.start <= m.start && p.teams.some((t) => codes.includes(t.code));
+      });
       if (!blocked) draw.add(m.id);
     }
   }
@@ -135,21 +187,23 @@ export type StandingRow = {
 
 /** W-L table built only from counted matches. Teams appear once they've been seen on or before the day. */
 export function buildStandings(all: Match[], view: DayView, day: string, tz: string): StandingRow[] {
+  const swiss = all.some((m) => isSwissBlock(m.block));
+  const countsForTable = (block: string) => (swiss ? isSwissBlock(block) : isTableBlock(block));
+
   const rows = new Map<string, StandingRow>();
   const add = (t: Team) => {
     if (!isTbd(t) && !rows.has(t.code)) rows.set(t.code, { team: t, wins: 0, losses: 0, rank: 0, status: null });
   };
 
   for (const m of all) {
-    if (isTableBlock(m.block) && dayKey(m.start, tz) < day) m.teams.forEach(add);
+    if (countsForTable(m.block) && dayKey(m.start, tz) < day) m.teams.forEach(add);
   }
   for (const m of view.matches) {
-    if (isTableBlock(m.block) && !m.teamsConcealed) m.teams.forEach(add);
+    if (countsForTable(m.block) && !m.teamsConcealed) m.teams.forEach(add);
   }
 
-  const swiss = all.some((m) => isSwissBlock(m.block));
   for (const m of view.counted) {
-    if (!isTableBlock(m.block) || !m.result) continue;
+    if (!countsForTable(m.block) || !m.result) continue;
     const w = rows.get(m.teams[m.result.winner].code);
     const l = rows.get(m.teams[1 - m.result.winner].code);
     if (w) w.wins++;
@@ -167,18 +221,20 @@ export function buildStandings(all: Match[], view: DayView, day: string, tz: str
   return sorted;
 }
 
-export type Stage = "playin" | "swiss" | "playoffs";
+export type Stage = "playin" | "swiss" | "playoffs" | "qualifier";
 
 export const STAGES: { id: Stage; name: string }[] = [
   { id: "playin", name: "Play-In" },
   { id: "swiss", name: "Swiss" },
   { id: "playoffs", name: "Playoffs" },
+  { id: "qualifier", name: "Regional Qualifier" },
 ];
 
 /** The board a block is drawn on. Other table blocks (weeks, groups) only feed the standings. */
 export function stageOf(block: string): Stage | null {
   if (/play.?in/i.test(block)) return "playin";
   if (isSwissBlock(block)) return "swiss";
+  if (/regional qualifier/i.test(block)) return "qualifier";
   return isTableBlock(block) ? null : "playoffs";
 }
 
@@ -349,29 +405,30 @@ const ROUND_NAMES: Record<number, string> = { 1: "Final", 2: "Semifinals", 4: "Q
 
 /**
  * A play-in or playoff bracket laid out like the Swiss board. Like Swiss, a match is placed once its
- * teams are known and their earlier results counted; the rest stay as open slots the format predicts.
- * Brackets the format can't be worked out for get one column per block instead.
+ * teams are known and their earlier results counted; standard formats keep format-predicted open slots,
+ * while irregular regional brackets place matches monotonically by each team's round and bracket row.
  */
 export function buildBracket(stage: Match[], view: DayView, day: string, tz: string): Board {
   const todayById = new Map(view.matches.map((m) => [m.id, m]));
   const countedIds = new Set(view.counted.map((m) => m.id));
   const template = bracketPlaces(stage.length);
-  const blocks = [...new Set(stage.map((m) => m.block))];
   const key = (p: Place) => `${p.col}-${p.row}`;
 
   const expected = new Map<string, number>();
-  for (const p of template?.places ?? stage.map((m) => ({ col: blocks.indexOf(m.block), row: 0 }))) {
+  for (const p of template?.places ?? []) {
     expected.set(key(p), (expected.get(key(p)) ?? 0) + 1);
   }
 
-  const seats = new Map<string, Seat>();
+  const seats = new Map<string, { col: number; losses: number; lower: boolean }>();
   const seat = (t: Team) => {
     let s = seats.get(t.code);
-    if (!s) seats.set(t.code, (s = { games: 0, losses: 0 }));
+    if (!s) seats.set(t.code, (s = { col: 0, losses: 0, lower: false }));
     return s;
   };
   const placed = new Map<string, BracketSlot[]>();
   let hidden = 0;
+  let maxPlacedCol = -1;
+  let finalCol: number | null = null;
 
   for (const m of stage) {
     const d = dayKey(m.start, tz);
@@ -380,23 +437,43 @@ export function buildBracket(stage: Match[], view: DayView, day: string, tz: str
       continue;
     }
     const [a, b] = [seat(m.teams[0]), seat(m.teams[1])];
-    // The last match is the final even when a league's bracket strays from the standard one.
-    const place = !template
-      ? { col: blocks.indexOf(m.block), row: 0 }
-      : m === stage.at(-1)
+    const isFinal = m === stage.at(-1) && (/final/i.test(m.block) || a.col > 0 || b.col > 0);
+    let place: Place;
+    if (template) {
+      place = isFinal
         ? template.places.at(-1)!
-        : { col: Math.max(a.games, b.games), row: template.double ? Math.min(a.losses, b.losses) : 0 };
+        : { col: Math.max(a.col, b.col), row: template.double ? Math.min(a.losses, b.losses) : 0 };
+    } else if (isFinal) {
+      place = { col: Math.max(a.col, b.col, maxPlacedCol + 1), row: 0 };
+    } else {
+      const inLower = a.losses > 0 || b.losses > 0 || a.lower || b.lower;
+      place = { col: Math.max(a.col, b.col), row: inLower ? 1 : 0 };
+    }
+    if (isFinal) finalCol = place.col;
+    if (place.col > maxPlacedCol) maxPlacedCol = place.col;
+
     const result = countedIds.has(m.id) ? m.result : null;
     placed.set(key(place), [
       ...(placed.get(key(place)) ?? []),
       { id: m.id, day: d, teams: m.teams, result, bestOf: m.bestOf, isToday: d === day },
     ]);
+    // Always advance both teams past this column so no team can appear twice in the same column.
+    a.col = place.col + 1;
+    b.col = place.col + 1;
+    if (!isFinal && place.row > 0) {
+      a.lower = true;
+      b.lower = true;
+    }
     if (result) {
-      const [w, l] = result.winner === 0 ? [a, b] : [b, a];
-      w.games++;
-      l.games++;
+      const l = result.winner === 0 ? b : a;
       l.losses++;
     }
+  }
+
+  let upcomingCol: number | null = null;
+  if (!template && hidden > 0) {
+    upcomingCol = maxPlacedCol + 1;
+    expected.set(key({ col: upcomingCol, row: 0 }), hidden);
   }
 
   const places = [...new Set([...expected.keys(), ...placed.keys()])]
@@ -406,6 +483,7 @@ export function buildBracket(stage: Match[], view: DayView, day: string, tz: str
     })
     .sort((p, q) => p.col - q.col || p.row - q.row);
   const lastCol = places.at(-1)?.col ?? 0;
+  const hasLower = Boolean(template?.double) || places.some((p) => p.row > 0);
 
   const columns: BoardColumn[] = [];
   for (const p of places) {
@@ -416,22 +494,32 @@ export function buildBracket(stage: Match[], view: DayView, day: string, tz: str
     if (!slots.length && !open) continue;
     let column = columns.find((c) => c.col === p.col);
     if (!column) {
-      const title = !template
-        ? blocks[p.col]
-        : template.double
-          ? p.col === lastCol
-            ? "Final"
-            : `Round ${p.col + 1}`
-          : ROUND_NAMES[expected.get(key(p)) ?? 0] ?? `Round ${p.col + 1}`;
+      const exp = expected.get(key(p)) ?? 0;
+      const title =
+        p.col === upcomingCol
+          ? "Upcoming"
+          : template
+            ? template.double
+              ? p.col === lastCol
+                ? "Final"
+                : `Round ${p.col + 1}`
+              : slots.length > exp
+                ? `Round ${p.col + 1}`
+                : ROUND_NAMES[exp] ?? `Round ${p.col + 1}`
+            : p.col === finalCol
+              ? "Final"
+              : `Round ${p.col + 1}`;
       columns.push((column = { col: p.col, title, boxes: [] }));
     }
-    const title = !template?.double
-      ? null
-      : p.col === lastCol
-        ? "Grand final"
-        : p.row === 0
-          ? "Upper bracket"
-          : "Lower bracket";
+    const isFinalCol = template ? template.double && p.col === lastCol : p.col === finalCol;
+    const title =
+      p.col === upcomingCol || !hasLower
+        ? null
+        : isFinalCol
+          ? "Grand final"
+          : p.row === 0
+            ? "Upper bracket"
+            : "Lower bracket";
     column.boxes.push({ kind: "pool", row: p.row, title, record: null, slots, open });
   }
   return { columns, layout: "rows" };

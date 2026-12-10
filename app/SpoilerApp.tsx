@@ -1,15 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { demoMatches, demoTournaments } from "@/lib/demo";
 import { LEAGUES } from "@/lib/leagues";
 import {
+  addDays,
   buildBracket,
   buildDay,
   buildStandings,
   buildSwiss,
   dayKey,
   isAfterMidnight,
+  isTableBlock,
+  isTbd,
+  isValidDay,
+  isValidTimeZone,
   STAGES,
   stageOf,
   todayKey,
@@ -26,6 +31,10 @@ import { DEFAULT_TIME_ZONE, deviceTimeZone, TimeZoneSelect } from "./TimeZoneSel
 import { WatchedPicker, type MatchDay } from "./WatchedPicker";
 
 type Load<T> = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; data: T };
+type TournamentLoad =
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; league: BoardLeague; data: Tournament[] };
 
 // The demo league never touches the API: its tournaments are generated for the visitor's time zone.
 const loadTournaments = (league: BoardLeague, tz: string) =>
@@ -61,10 +70,16 @@ function stageForDay(all: Match[], view: DayView, day: string, tz: string): Stag
   return all.filter((m) => dayKey(m.start, tz) <= day).map((m) => stageOf(m.block)).filter((s) => s).at(-1) ?? null;
 }
 
-function pickDay(t: Tournament, matches: Match[], tz: string) {
+function validSavedDay(tournamentId: string, today: string): string | null {
+  const saved = store.day(tournamentId);
+  return saved && isValidDay(saved) && saved <= today ? saved : null;
+}
+
+function pickDay(t: Tournament, matches: Match[], tz: string, preferredDay?: string | null) {
   const today = todayKey(tz);
-  const saved = store.day(t.id);
-  if (saved && saved <= today) return saved;
+  if (preferredDay && isValidDay(preferredDay) && preferredDay <= today) return preferredDay;
+  const saved = validSavedDay(t.id, today);
+  if (saved) return saved;
   // Ongoing: start from today. Finished: start at the beginning so nothing is given away.
   if (t.startDate <= today && today <= t.endDate) return today;
   return matches.length ? dayKey(matches[0].start, tz) : t.startDate;
@@ -73,7 +88,7 @@ function pickDay(t: Tournament, matches: Match[], tz: string) {
 export function SpoilerApp() {
   const [league, setLeague] = useState<BoardLeague | null>(null);
   const [demo, setDemo] = useState(false);
-  const [tournaments, setTournaments] = useState<Load<Tournament[]>>({ status: "loading" });
+  const [tournaments, setTournaments] = useState<TournamentLoad>({ status: "loading" });
   const [tournamentId, setTournamentId] = useState<string | null>(null);
   const [matches, setMatches] = useState<Load<Match[]>>({ status: "loading" });
   const [day, setDay] = useState<string | null>(null);
@@ -85,68 +100,124 @@ export function SpoilerApp() {
   // "open": asked automatically when the site opens; "manual": the user pressed the calendar button.
   const [asking, setAsking] = useState<"open" | "manual" | null>(null);
   const [tz, setTz] = useState(DEFAULT_TIME_ZONE);
+  const urlInitRef = useRef<{ tournament: string | null; day: string | null }>({ tournament: null, day: null });
+  const matchLoadKeyRef = useRef("");
+  const tzRef = useRef(tz);
+  tzRef.current = tz;
 
   useEffect(() => {
-    setTz(store.timeZone() ?? deviceTimeZone());
+    const savedTz = store.timeZone();
+    setTz(savedTz && isValidTimeZone(savedTz) ? savedTz : deviceTimeZone());
+    const params = new URLSearchParams(location.search);
+    const isDemo = params.has("demo");
+    const urlLeague = params.get("league");
     const saved = store.league();
-    const isDemo = new URLSearchParams(location.search).has("demo");
+    urlInitRef.current = {
+      tournament: params.get("tournament"),
+      day: params.get("day"),
+    };
     setDemo(isDemo);
-    setLeague(isDemo ? "demo" : LEAGUES.some((l) => l.slug === saved) ? (saved as LeagueSlug) : "worlds");
+    const nextLeague: BoardLeague = isDemo
+      ? "demo"
+      : LEAGUES.some((l) => l.slug === urlLeague)
+        ? (urlLeague as LeagueSlug)
+        : LEAGUES.some((l) => l.slug === saved)
+          ? (saved as LeagueSlug)
+          : "worlds";
+    setLeague(nextLeague);
     setRevealed(store.revealed());
   }, []);
+
+  // Only re-run tournament load on tz change in demo mode (real leagues don't depend on tz for tournament lists).
+  const demoTz = league === "demo" ? tz : "";
 
   useEffect(() => {
     if (!league) return;
     let cancelled = false;
+    const activeTz = tzRef.current;
     setTournaments({ status: "loading" });
     setMatches({ status: "loading" });
     setDay(null);
-    loadTournaments(league, tz)
+    loadTournaments(league, activeTz)
       .then((list) => {
         if (cancelled) return;
         if (!list.length) throw new Error("Nothing’s been played yet");
-        const today = todayKey(tz);
+        const today = todayKey(activeTz);
+        const fromUrl = urlInitRef.current.tournament
+          ? list.find((t) => t.id === urlInitRef.current.tournament)
+          : undefined;
+        urlInitRef.current.tournament = null;
         const saved = list.find((t) => t.id === store.tournament(league));
         const current = list.find((t) => t.startDate <= today && today <= t.endDate);
-        setTournaments({ status: "ready", data: list });
-        setTournamentId((saved ?? current ?? list[0]).id);
+        setTournaments({ status: "ready", league, data: list });
+        setTournamentId((fromUrl ?? saved ?? current ?? list[0]).id);
       })
       .catch((e: Error) => !cancelled && setTournaments({ status: "error", message: e.message }));
     return () => {
       cancelled = true;
     };
-  }, [league]);
+  }, [league, demoTz]);
 
   // On a phone the event tabs scroll sideways; keep the chosen one in view.
   useEffect(() => {
     document.querySelector(".tabs [aria-current='page']")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [league]);
 
-  const tournament = tournaments.status === "ready" ? tournaments.data.find((t) => t.id === tournamentId) : undefined;
+  const tournament =
+    tournaments.status === "ready" && tournaments.league === league
+      ? tournaments.data.find((t) => t.id === tournamentId)
+      : undefined;
 
   useEffect(() => {
     if (!league || !tournament) return;
     let cancelled = false;
+    const activeTz = tzRef.current;
+    const loadKey = `${league}:${tournament.id}:${activeTz}`;
+    matchLoadKeyRef.current = loadKey;
     setMatches({ status: "loading" });
     setDay(null);
-    loadMatches(league, tournament.id, tz)
+    loadMatches(league, tournament.id, activeTz)
       .then((list) => {
         if (cancelled) return;
+        const urlDay = urlInitRef.current.day;
+        urlInitRef.current.day = null;
+        const validUrlDay = urlDay && isValidDay(urlDay) && urlDay <= todayKey(activeTz) ? urlDay : null;
         setMatches({ status: "ready", data: list });
-        setDay(pickDay(tournament, list, tz));
+        setDay(pickDay(tournament, list, activeTz, validUrlDay));
         setStage(null);
         setPeeked(new Set());
-        setAsking(store.askedRecently(tournament.id) ? null : "open");
+        setAsking(validUrlDay || store.askedRecently(tournament.id) ? null : "open");
       })
       .catch((e: Error) => !cancelled && setMatches({ status: "error", message: e.message }));
     return () => {
       cancelled = true;
     };
-  }, [league, tournament]);
+  }, [league, tournament, demoTz]);
+
+  // Keep shareable URL query state in sync without adding noisy history entries.
+  useEffect(() => {
+    if (!league || !tournament || !day) return;
+    const params = new URLSearchParams();
+    if (demo) params.set("demo", "");
+    if (league !== "demo") params.set("league", league);
+    params.set("tournament", tournament.id);
+    params.set("day", day);
+    const query = params.toString().replace(/(^|&)demo=(&|$)/, "$1demo$2");
+    const nextUrl = `${location.pathname}?${query}`;
+    if (`${location.pathname}${location.search}` !== nextUrl) {
+      history.replaceState(null, "", nextUrl);
+    }
+  }, [demo, league, tournament, day]);
 
   const chooseLeague = (slug: BoardLeague) => {
     if (slug === league) return;
     if (slug !== "demo") store.setLeague(slug);
+    matchLoadKeyRef.current = "";
+    setTournaments({ status: "loading" });
+    setTournamentId(null);
+    setMatches({ status: "loading" });
+    setDay(null);
+    setAsking(null);
     setLeague(slug);
   };
 
@@ -160,7 +231,7 @@ export function SpoilerApp() {
 
   const goTo = useCallback(
     (d: string) => {
-      if (!tournament || d > todayKey(tz)) return;
+      if (!tournament || !isValidDay(d) || d > todayKey(tz)) return;
       store.setDay(tournament.id, d);
       setDay(d);
       setStage(null);
@@ -168,48 +239,82 @@ export function SpoilerApp() {
     [tournament, tz],
   );
 
-  const pickWatched = (watched: string | null) => {
+  const pickWatched = (picked: string | null) => {
     if (!tournament || !all) return;
     const days = [...new Set(all.map((m) => dayKey(m.start, tz)))].sort();
     const today = todayKey(tz);
-    const next = watched ? days.find((d) => d > watched && d <= today) ?? watched : days[0] ?? tournament.startDate;
+    let target: string;
+    if (asking === "manual") {
+      // Calendar button ("Jump to a day"): open the chosen day directly without advancing past it.
+      target = picked ?? days[0] ?? tournament.startDate;
+    } else if (picked) {
+      const nextMatch = days.find((d) => d > picked && d <= today);
+      const dayAfter = addDays(picked, 1);
+      target = nextMatch ?? (dayAfter <= today ? dayAfter : picked);
+    } else {
+      target = days[0] ?? tournament.startDate;
+    }
     store.setAsked(tournament.id);
-    goTo(next);
+    goTo(target);
+    setAsking(null);
+  };
+
+  const resumeDay = (target: string) => {
+    if (!tournament) return;
+    store.setAsked(tournament.id);
+    goTo(target);
     setAsking(null);
   };
 
   const chooseTimeZone = (next: string) => {
+    if (!isValidTimeZone(next)) return;
     store.setTimeZone(next);
     setTz(next);
+    const nextToday = todayKey(next);
+    if (day && day > nextToday) {
+      setDay(nextToday);
+      if (tournament) store.setDay(tournament.id, nextToday);
+    }
   };
 
-  const toggleReveal = (m: Match) => {
+  const toggleReveal = (m: DayMatch) => {
     const { id } = m;
+    if (m.shown) {
+      setPeeked((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      setRevealed((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        store.setRevealed(next);
+        return next;
+      });
+      return;
+    }
     if (m.state !== "completed") {
       setPeeked((prev) => {
         const next = new Set(prev);
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
+        next.add(id);
         return next;
       });
-      // Fetch again so the peek shows the score as it is now, not as it was when the page loaded.
-      if (!peeked.has(id) && league && tournament) {
+      // Fetch again so the peek shows the score as it is now, guarded against stale league/tournament switches.
+      if (league && tournament) {
+        const reqKey = matchLoadKeyRef.current;
         loadMatches(league, tournament.id, tz)
-          .then((list) => setMatches({ status: "ready", data: list }))
+          .then((list) => {
+            if (matchLoadKeyRef.current === reqKey) setMatches({ status: "ready", data: list });
+          })
           .catch(() => {});
       }
       return;
     }
-    setPeeked((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
     setRevealed((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      next.add(id);
       store.setRevealed(next);
       return next;
     });
@@ -219,9 +324,10 @@ export function SpoilerApp() {
     () => (all && day ? buildDay(all, day, new Set([...revealed, ...peeked]), tz) : null),
     [all, day, revealed, peeked, tz],
   );
+  const hasTable = useMemo(() => all?.some((m) => isTableBlock(m.block)) ?? false, [all]);
   const standings = useMemo(
-    () => (all && view && day ? buildStandings(all, view, day, tz) : []),
-    [all, view, day, tz],
+    () => (all && view && day && hasTable ? buildStandings(all, view, day, tz) : []),
+    [all, view, day, tz, hasTable],
   );
   const stages = useMemo(() => STAGES.filter((s) => all?.some((m) => stageOf(m.block) === s.id)), [all]);
   const activeStage =
@@ -235,11 +341,57 @@ export function SpoilerApp() {
   const error = tournaments.status === "error" ? tournaments.message : matches.status === "error" ? matches.message : null;
   const today = todayKey(tz);
   const nextDay = view?.nextDay && view.nextDay <= today ? view.nextDay : null;
+  const completedToday = view?.matches.filter((m) => m.state === "completed") ?? [];
   const revealedCount = view?.matches.filter((m) => m.revealed).length ?? 0;
+  const allCompletedRevealed = completedToday.length > 0 && completedToday.every((m) => m.revealed);
   const asOf = day
     ? `As of ${shortDate(day)}${revealedCount > 0 ? ` · ${revealedCount} revealed` : ""}`
     : "";
   const blocks = view ? [...new Set(view.matches.map((m) => m.block))] : [];
+
+  const toggleRevealAll = () => {
+    if (!view || !completedToday.length) return;
+    const ids = view.matches.map((m) => m.id);
+    if (allCompletedRevealed) {
+      setPeeked((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+      setRevealed((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        store.setRevealed(next);
+        return next;
+      });
+    } else {
+      setPeeked((prev) => {
+        const next = new Set(prev);
+        for (const m of completedToday) next.delete(m.id);
+        return next;
+      });
+      setRevealed((prev) => {
+        const next = new Set(prev);
+        for (const m of completedToday) next.add(m.id);
+        store.setRevealed(next);
+        return next;
+      });
+    }
+  };
+
+  const onStageTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (!stages.length) return;
+    let nextIndex = -1;
+    if (e.key === "ArrowRight") nextIndex = (index + 1) % stages.length;
+    else if (e.key === "ArrowLeft") nextIndex = (index - 1 + stages.length) % stages.length;
+    else if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = stages.length - 1;
+    if (nextIndex === -1) return;
+    e.preventDefault();
+    const next = stages[nextIndex];
+    setStage(next.id);
+    document.getElementById(`stage-tab-${next.id}`)?.focus();
+  };
 
   const matchDays = useMemo<MatchDay[]>(() => {
     if (!all) return [];
@@ -269,6 +421,8 @@ export function SpoilerApp() {
     </label>
   );
 
+  const singleColumn = !error && !asking && Boolean(view) && !hasTable;
+
   return (
     <>
       <header className="top">
@@ -295,7 +449,7 @@ export function SpoilerApp() {
         </div>
       </header>
 
-      <main className="main">
+      <main className={`main${singleColumn ? " main-single" : ""}`}>
         {error ? (
           <div className="notice" role="alert">
             <p className="notice-title">{error}</p>
@@ -307,11 +461,15 @@ export function SpoilerApp() {
           <Loading />
         ) : asking ? (
           <WatchedPicker
+            mode={asking === "manual" ? "jump" : "watched"}
             tournament={tournament}
             tournamentSelect={tournamentSelect}
             days={matchDays}
-            lastViewed={store.day(tournament.id)}
+            today={today}
+            currentDay={day}
+            lastViewed={validSavedDay(tournament.id, today)}
             onPick={pickWatched}
+            onResume={resumeDay}
             onCancel={asking === "manual" ? () => setAsking(null) : null}
           />
         ) : (
@@ -329,8 +487,8 @@ export function SpoilerApp() {
                   <button
                     type="button"
                     className="btn icon"
-                    aria-label="Change day"
-                    title="Change day"
+                    aria-label="Jump to a day"
+                    title="Jump to a day"
                     onClick={() => setAsking("manual")}
                   >
                     <Icon name="calendar" size={16} />
@@ -354,7 +512,11 @@ export function SpoilerApp() {
               {view.matches.length === 0 ? (
                 <div className="empty">
                   <p className="empty-title">No matches</p>
-                  {view.nextMatchDay && <p>Next match day: {longDate(view.nextMatchDay)}</p>}
+                  {all?.length === 0 && tournament.endDate < today ? (
+                    <p>Schedule archive for {tournament.name} isn&rsquo;t available from LoL Esports.</p>
+                  ) : (
+                    view.nextMatchDay && <p>Next match day: {longDate(view.nextMatchDay)}</p>
+                  )}
                 </div>
               ) : (
                 <>
@@ -368,6 +530,11 @@ export function SpoilerApp() {
                     <span className="bar" aria-hidden="true">
                       <i style={{ width: `${(revealedCount / view.matches.length) * 100}%` }} />
                     </span>
+                    {completedToday.length > 0 && (
+                      <button type="button" className="btn ghost progress-btn" onClick={toggleRevealAll}>
+                        {allCompletedRevealed ? "Hide all" : "Reveal all"}
+                      </button>
+                    )}
                   </div>
                   <ol className="matches">
                     {view.matches.map((m) => (
@@ -379,16 +546,23 @@ export function SpoilerApp() {
             </section>
 
             {board && activeStage && (
-              <section className="swiss" aria-label="Stages">
+              <section className="swiss" aria-labelledby="stages-heading">
+                <h2 id="stages-heading" className="sr-only">
+                  Stages
+                </h2>
                 <div className="swiss-head">
-                  <div className="side-tabs stage-tabs" role="tablist">
-                    {stages.map((st) => (
+                  <div className="side-tabs stage-tabs" role="tablist" aria-label="Tournament stages">
+                    {stages.map((st, index) => (
                       <button
                         key={st.id}
+                        id={`stage-tab-${st.id}`}
                         type="button"
                         role="tab"
                         aria-selected={st.id === activeStage}
+                        aria-controls={`stage-panel-${st.id}`}
+                        tabIndex={st.id === activeStage ? 0 : -1}
                         onClick={() => setStage(st.id)}
+                        onKeyDown={(e) => onStageTabKeyDown(e, index)}
                       >
                         {st.name}
                       </button>
@@ -396,19 +570,23 @@ export function SpoilerApp() {
                   </div>
                   <span className="swiss-asof">{asOf}</span>
                 </div>
-                <StageBoard key={`${tournament.id}-${activeStage}`} board={board} scrollKey={`${day}-${activeStage}`} />
+                <div id={`stage-panel-${activeStage}`} role="tabpanel" aria-labelledby={`stage-tab-${activeStage}`}>
+                  <StageBoard key={`${tournament.id}-${activeStage}`} board={board} scrollKey={`${day}-${activeStage}`} />
+                </div>
               </section>
             )}
 
-            <div className="side-wrap">
-              <aside className="side" aria-label="Standings">
-                <div className="side-tabs">
-                  <h2 className="side-title">Standings</h2>
-                </div>
-                <p className="note">{asOf}</p>
-                <Standings rows={standings} />
-              </aside>
-            </div>
+            {hasTable && (
+              <div className="side-wrap">
+                <aside className="side" aria-label="Standings">
+                  <div className="side-tabs">
+                    <h2 className="side-title">Standings</h2>
+                  </div>
+                  <p className="note">{asOf}</p>
+                  <Standings rows={standings} />
+                </aside>
+              </div>
+            )}
           </>
         )}
       </main>
@@ -426,9 +604,11 @@ export function SpoilerApp() {
 }
 
 function Logo({ team, size }: { team: Team | null; size: number }) {
-  if (!team) return <span className="logo logo-tbd" style={{ width: size, height: size }} aria-hidden="true" />;
+  if (!team || !team.image || isTbd(team)) {
+    return <span className="logo logo-tbd" style={{ width: size, height: size }} aria-hidden="true" />;
+  }
   // eslint-disable-next-line @next/next/no-img-element
-  return <img className="logo" src={team.image} alt="" width={size} height={size} loading="lazy" />;
+  return <img className="logo" src={team.image} alt="" width={size} height={size} loading="lazy" decoding="async" />;
 }
 
 function MatchRow({ m, tz, onToggle }: { m: DayMatch; tz: string; onToggle: () => void }) {

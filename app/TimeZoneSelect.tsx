@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { isValidTimeZone } from "@/lib/spoiler";
 import { Icon } from "./Icon";
 
 // Only used before the page has mounted; visitors start on their device's zone.
@@ -13,8 +14,9 @@ const ALIASES: Record<string, string> = {
 
 export function deviceTimeZone() {
   try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return ALIASES[tz] ?? (tz || DEFAULT_TIME_ZONE);
+    const raw = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const tz = ALIASES[raw] ?? raw;
+    return tz && isValidTimeZone(tz) ? tz : DEFAULT_TIME_ZONE;
   } catch {
     return DEFAULT_TIME_ZONE;
   }
@@ -50,12 +52,16 @@ const ZONES: { id: string; label: string }[] = [
 ];
 
 function offset(tz: string) {
-  const part = new Intl.DateTimeFormat("en-GB", { timeZone: tz, timeZoneName: "shortOffset" })
-    .formatToParts(new Date())
-    .find((p) => p.type === "timeZoneName");
-  // ICU builds disagree on zero ("GMT" vs "GMT+0"), so normalise it.
-  const raw = part?.value ?? "GMT";
-  return raw === "GMT" ? "UTC+0" : raw.replace("GMT", "UTC");
+  try {
+    const part = new Intl.DateTimeFormat("en-GB", { timeZone: tz, timeZoneName: "shortOffset" })
+      .formatToParts(new Date())
+      .find((p) => p.type === "timeZoneName");
+    // ICU builds disagree on zero ("GMT" vs "GMT+0"), so normalise it.
+    const raw = part?.value ?? "GMT";
+    return raw === "GMT" ? "UTC+0" : raw.replace("GMT", "UTC");
+  } catch {
+    return "UTC+0";
+  }
 }
 
 export function TimeZoneSelect({ value, onChange }: { value: string; onChange: (tz: string) => void }) {

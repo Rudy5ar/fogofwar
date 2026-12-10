@@ -4,7 +4,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Board, BoardBox, BracketSlot } from "@/lib/spoiler";
 import type { Team } from "@/lib/types";
 
-type Focus = { focus: string | null; onHover: (code: string | null) => void; onPin: (code: string) => void };
+type Focus = {
+  focus: string | null;
+  pinned: string | null;
+  onHover: (code: string | null) => void;
+  onPin: (code: string) => void;
+};
 
 function Squares({ wins, losses }: { wins: number; losses: number }) {
   if (!wins && !losses) return null;
@@ -42,13 +47,14 @@ function TeamRow({
     );
   }
   const on = f.focus === team.code;
+  const pressed = f.pinned === team.code;
   return (
     <button
       type="button"
       className={`sw-team${state ? ` sw-${state}` : ""}${on ? " is-on" : ""}`}
       data-team={team.code}
       data-col={col}
-      aria-pressed={on}
+      aria-pressed={pressed}
       title={team.name}
       onPointerEnter={(e) => e.pointerType === "mouse" && f.onHover(team.code)}
       onPointerLeave={(e) => e.pointerType === "mouse" && f.onHover(null)}
@@ -56,8 +62,12 @@ function TeamRow({
       onBlur={() => f.onHover(null)}
       onClick={() => f.onPin(team.code)}
     >
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img className="logo" src={team.image} alt="" width={20} height={20} loading="lazy" />
+      {team.image ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img className="logo" src={team.image} alt="" width={20} height={20} loading="lazy" decoding="async" />
+      ) : (
+        <span className="logo logo-tbd" style={{ width: 20, height: 20 }} aria-hidden="true" />
+      )}
       <span className="sw-code">{team.code}</span>
       {score !== undefined && <span className="sw-score">{score}</span>}
     </button>
@@ -139,6 +149,7 @@ function tracePath(board: HTMLElement, code: string) {
     .sort((a, b) => a.col - b.col);
   const parts: string[] = [];
   for (let i = 1; i < rows.length; i++) {
+    if (rows[i].col <= rows[i - 1].col) continue;
     const a = rows[i - 1].r;
     const b = rows[i].r;
     const x1 = a.right - origin.left;
@@ -177,16 +188,34 @@ export function StageBoard({ board, scrollKey }: { board: Board; scrollKey: stri
   }, [scrollKey]);
 
   useEffect(() => {
-    if (!pinned) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setPinned(null);
+    if (!pinned && !hover) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPinned(null);
+        setHover(null);
+      }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pinned]);
+  }, [pinned, hover]);
 
   // A title row, then one row per bracket (upper, lower).
   const rows = Math.max(0, ...board.columns.flatMap((c) => c.boxes.map((b) => b.row))) + 2;
   const style = board.layout === "rows" ? { gridTemplateRows: `repeat(${rows}, auto)` } : undefined;
-  const f: Focus = { focus, onHover: setHover, onPin: (code) => setPinned((p) => (p === code ? null : code)) };
+  const f: Focus = {
+    focus,
+    pinned,
+    onHover: setHover,
+    onPin: (code) => {
+      setPinned((p) => {
+        if (p === code) {
+          setHover(null);
+          return null;
+        }
+        return code;
+      });
+    },
+  };
 
   return (
     <div
