@@ -34,13 +34,16 @@ type Load<T> = { status: "loading" } | { status: "error"; message: string } | { 
 type TournamentLoad =
   | { status: "loading" }
   | { status: "error"; message: string }
-  | { status: "ready"; league: BoardLeague; data: Tournament[] };
+  | { status: "ready"; league: BoardLeague; data: Tournament[]; upcoming: Tournament | null };
 
 // The demo league never touches the API: its tournaments are generated for the visitor's time zone.
 const loadTournaments = (league: BoardLeague, tz: string) =>
   league === "demo"
-    ? Promise.resolve(demoTournaments(tz))
-    : getJson<{ tournaments: Tournament[] }>(`/api/${league}/tournaments`).then((r) => r.tournaments);
+    ? Promise.resolve({ tournaments: demoTournaments(tz), upcoming: null as Tournament | null })
+    : getJson<{ tournaments: Tournament[]; upcoming?: Tournament | null }>(`/api/${league}/tournaments`).then((r) => ({
+        tournaments: r.tournaments,
+        upcoming: r.upcoming ?? null,
+      }));
 
 const loadMatches = (league: BoardLeague, id: string, tz: string) =>
   league === "demo"
@@ -60,6 +63,10 @@ const shortDate = (day: string) =>
   new Date(`${day}T12:00:00`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
 const time = (iso: string, tz: string) =>
   new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: tz });
+const daysUntil = (target: string, from: string) => {
+  const diff = Math.round((Date.parse(`${target}T12:00:00Z`) - Date.parse(`${from}T12:00:00Z`)) / 86_400_000);
+  return diff === 1 ? "tomorrow" : `in ${diff} days`;
+};
 
 /** The stage played on the chosen day, else the one whose draw is out, else the latest one already under way. */
 function stageForDay(all: Match[], view: DayView, day: string, tz: string): Stage | null {
@@ -139,7 +146,7 @@ export function SpoilerApp() {
     setMatches({ status: "loading" });
     setDay(null);
     loadTournaments(league, activeTz)
-      .then((list) => {
+      .then(({ tournaments: list, upcoming }) => {
         if (cancelled) return;
         if (!list.length) throw new Error("Nothing’s been played yet");
         const today = todayKey(activeTz);
@@ -149,7 +156,7 @@ export function SpoilerApp() {
         urlInitRef.current.tournament = null;
         const saved = list.find((t) => t.id === store.tournament(league));
         const current = list.find((t) => t.startDate <= today && today <= t.endDate);
-        setTournaments({ status: "ready", league, data: list });
+        setTournaments({ status: "ready", league, data: list, upcoming });
         setTournamentId((fromUrl ?? saved ?? current ?? list[0]).id);
       })
       .catch((e: Error) => !cancelled && setTournaments({ status: "error", message: e.message }));
@@ -422,6 +429,22 @@ export function SpoilerApp() {
   );
 
   const singleColumn = !error && !asking && Boolean(view) && !hasTable;
+  const upcomingEvent =
+    tournaments.status === "ready" && tournaments.league === league
+      ? tournaments.upcoming ?? tournaments.data.find((t) => t.startDate > today) ?? null
+      : null;
+  const isOffseason =
+    league !== "demo" &&
+    tournaments.status === "ready" &&
+    tournaments.league === league &&
+    !tournaments.data.some((t) => t.startDate <= today && today <= t.endDate) &&
+    Boolean(tournament && tournament.endDate < today);
+  const firstMatchDay = all && all.length ? dayKey(all[0].start, tz) : null;
+  const lastMatchDay = all && all.length ? dayKey(all.at(-1)!.start, tz) : null;
+  const upNext =
+    all && view?.nextMatchDay
+      ? all.filter((m) => dayKey(m.start, tz) === view.nextMatchDay && view.draw.has(m.id))
+      : [];
 
   return (
     <>
@@ -475,6 +498,21 @@ export function SpoilerApp() {
         ) : (
           <>
             <section className="day-col" aria-labelledby="day-title">
+              {isOffseason && tournament && (
+                <div className="offseason" role="status">
+                  <span className="offseason-tag">Offseason</span>
+                  <span>
+                    {tournament.name} ended {shortDate(tournament.endDate)} — browsing spoiler-free replay.
+                    {upcomingEvent && upcomingEvent.startDate > today && (
+                      <>
+                        {" "}
+                        Next up: <b>{upcomingEvent.name}</b> ({shortDate(upcomingEvent.startDate)},{" "}
+                        {daysUntil(upcomingEvent.startDate, today)}).
+                      </>
+                    )}
+                  </span>
+                </div>
+              )}
               <div className="day-head">
                 <div>
                   <h1 id="day-title">{longDate(day)}</h1>
@@ -511,11 +549,70 @@ export function SpoilerApp() {
 
               {view.matches.length === 0 ? (
                 <div className="empty">
-                  <p className="empty-title">No matches</p>
                   {all?.length === 0 && tournament.endDate < today ? (
-                    <p>Schedule archive for {tournament.name} isn&rsquo;t available from LoL Esports.</p>
+                    <>
+                      <p className="empty-title">Schedule unavailable</p>
+                      <p>Schedule archive for {tournament.name} isn&rsquo;t available from LoL Esports.</p>
+                    </>
+                  ) : all?.length === 0 ? (
+                    <>
+                      <p className="empty-title">No matches yet</p>
+                      <p>{tournament.name} hasn&rsquo;t played any matches yet.</p>
+                    </>
+                  ) : lastMatchDay && day > lastMatchDay ? (
+                    <>
+                      <p className="empty-title">Tournament complete</p>
+                      <p>
+                        All {all?.length} matches of {tournament.name} are counted in the standings and stages below.
+                      </p>
+                      <div className="empty-actions">
+                        <button type="button" className="btn" onClick={() => goTo(lastMatchDay)}>
+                          <Icon name="chevron-left" size={16} />
+                          Back to last match day ({shortDate(lastMatchDay)})
+                        </button>
+                      </div>
+                    </>
                   ) : (
-                    view.nextMatchDay && <p>Next match day: {longDate(view.nextMatchDay)}</p>
+                    <>
+                      <p className="empty-title">{firstMatchDay && day < firstMatchDay ? "Before day one" : "Rest day"}</p>
+                      {view.nextMatchDay && (
+                        <>
+                          <p>
+                            Next match day: {longDate(view.nextMatchDay)}
+                            {view.nextMatchDay > today && ` (${daysUntil(view.nextMatchDay, today)})`}
+                          </p>
+                          {view.nextMatchDay <= today && (
+                            <div className="empty-actions">
+                              <button type="button" className="btn gold" onClick={() => goTo(view.nextMatchDay!)}>
+                                Jump to {shortDate(view.nextMatchDay)}
+                                <Icon name="chevron-right" size={16} />
+                              </button>
+                            </div>
+                          )}
+                          {upNext.length > 0 && (
+                            <div className="upnext">
+                              <p className="upnext-title">Up next on {shortDate(view.nextMatchDay)}</p>
+                              <ul className="upnext-list">
+                                {upNext.map((m) => (
+                                  <li key={m.id} className="upnext-item">
+                                    <span className="upnext-time">
+                                      {time(m.start, tz)} · Bo{m.bestOf}
+                                    </span>
+                                    <span className="upnext-teams">
+                                      <Logo team={m.teams[0]} size={20} />
+                                      <span>{m.teams[0].name}</span>
+                                      <span className="upnext-vs">vs</span>
+                                      <span>{m.teams[1].name}</span>
+                                      <Logo team={m.teams[1]} size={20} />
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </>
                   )}
                 </div>
               ) : (
